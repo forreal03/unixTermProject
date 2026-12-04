@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 420" font-family="-apple-system, 'Segoe UI', 'Malgun Gothic', sans-serif" font-size="14">
+  <rect width="900" height="420" rx="14" fill="#ffffff"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L10 5L0 10z" fill="#555"/>
+    </marker>
+  </defs>
+
+  <text x="450" y="34" text-anchor="middle" font-size="18" font-weight="700" fill="#222">smon 구조 — SunOS 5.11 (Solaris 11.3)</text>
+
+  <!-- kernel sources -->
+  <rect x="30" y="64" width="250" height="300" rx="10" fill="#eef4ff" stroke="#4a78d0"/>
+  <text x="155" y="90" text-anchor="middle" font-weight="700" fill="#2a4f99">커널이 주는 정보</text>
+  <text x="50" y="124" fill="#222">/proc/&lt;pid&gt;/psinfo</text>
+  <text x="50" y="142" font-size="12" fill="#666">프로세스 · 사용자 · 누적 CPU · 메모리</text>
+  <text x="50" y="176" fill="#222">kstat</text>
+  <text x="50" y="194" font-size="12" fill="#666">cpu_stat · cpu_info · link</text>
+  <text x="50" y="228" fill="#222">getloadavg · sysconf</text>
+  <text x="50" y="246" font-size="12" fill="#666">부하 · 메모리</text>
+  <text x="50" y="280" fill="#222">statvfs · getutxent</text>
+  <text x="50" y="298" font-size="12" fill="#666">디스크 · 로그인 수</text>
+  <text x="50" y="332" fill="#222">getpwuid</text>
+  <text x="50" y="350" font-size="12" fill="#666">사용자 이름</text>
+
+  <!-- smon -->
+  <rect x="330" y="64" width="250" height="300" rx="10" fill="#f3fbef" stroke="#4f9a3a"/>
+  <text x="455" y="90" text-anchor="middle" font-weight="700" fill="#2f6b20">smon</text>
+  <text x="350" y="124" fill="#222">① sample: 누적값 읽기</text>
+  <text x="350" y="158" fill="#222">② 직전 값과의 차이 ÷ 시간</text>
+  <text x="350" y="176" font-size="12" fill="#666">코어별 CPU · 프로세스 CPU · 망 속도</text>
+  <text x="350" y="210" fill="#222">③ 판정</text>
+  <text x="350" y="228" font-size="12" fill="#666">좀비: pr_nlwp == 0</text>
+  <text x="350" y="246" font-size="12" fill="#666">폭주: CPU 80% 이상 10초</text>
+  <text x="350" y="280" fill="#222">④ draw: 화면 다시 그리기</text>
+  <text x="350" y="314" fill="#222">SIGALRM 2초마다 read 깨움</text>
+  <text x="350" y="332" font-size="12" fill="#666">SIGINT · SIGTERM 종료, SIGWINCH 크기</text>
+
+  <!-- terminal -->
+  <rect x="630" y="64" width="240" height="190" rx="10" fill="#222831"/>
+  <text x="750" y="90" text-anchor="middle" font-weight="700" fill="#f0f0f0">터미널 상태판</text>
+  <text x="648" y="122" font-family="Consolas, monospace" font-size="12" fill="#9fe39f">CPU  [###.......]  12%</text>
+  <text x="648" y="142" font-family="Consolas, monospace" font-size="12" fill="#9fe39f">cpu3 [########] 100%</text>
+  <text x="648" y="162" font-family="Consolas, monospace" font-size="12" fill="#9fe39f">MEM  [######....]  66%</text>
+  <text x="648" y="182" font-family="Consolas, monospace" font-size="12" fill="#9fe39f">NET  net0  4.8 MB/s</text>
+  <text x="648" y="206" font-family="Consolas, monospace" font-size="12" fill="#ffb86b">hog   99%  ← CPU 폭주</text>
+  <text x="648" y="226" font-family="Consolas, monospace" font-size="12" fill="#ff7b7b">Z &lt;defunct&gt; ← 좀비</text>
+
+  <!-- action -->
+  <rect x="630" y="280" width="240" height="84" rx="10" fill="#fff6ec" stroke="#d08a3a"/>
+  <text x="750" y="306" text-anchor="middle" font-weight="700" fill="#8a5212">키 입력 → kill(SIGTERM)</text>
+  <text x="648" y="330" font-size="12" fill="#555">z: 내 좀비의 부모 · x: 내 폭주</text>
+  <text x="648" y="348" font-size="12" fill="#555">smon과 그 셸은 대상에서 제외</text>
+
+  <path d="M280 214H326" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
+  <path d="M580 160H626" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
+  <path d="M750 254V276" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
+  <path d="M630 322H584" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
+
+  <text x="450" y="398" text-anchor="middle" font-size="12" fill="#777">C · gcc 4.8 · -lkstat · 외부 라이브러리 없음</text>
+</svg>
