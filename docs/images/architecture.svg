@@ -32,11 +32,12 @@
   <text x="350" y="228" font-size="12" fill="#666">좀비: pr_nlwp == 0</text>
   <text x="350" y="246" font-size="12" fill="#666">폭주: CPU 80% 이상 10초</text>
   <text x="350" y="280" fill="#222">④ draw: 화면 다시 그리기</text>
-  <text x="350" y="314" fill="#222">SIGALRM 2초마다 read 깨움</text>
-  <text x="350" y="332" font-size="12" fill="#666">SIGINT · SIGTERM 종료, SIGWINCH 크기</text>
+  <text x="350" y="314" fill="#222">setitimer → SIGALRM 2초마다</text>
+  <text x="350" y="332" font-size="12" fill="#666">read 동안만 시그널 받기 (sigprocmask)</text>
+  <text x="350" y="350" font-size="12" fill="#666">SIGINT · SIGWINCH · SIGTSTP 처리</text>
 
   <!-- terminal -->
-  <rect x="630" y="64" width="240" height="190" rx="10" fill="#222831"/>
+  <rect x="630" y="64" width="240" height="180" rx="10" fill="#222831"/>
   <text x="750" y="90" text-anchor="middle" font-weight="700" fill="#f0f0f0">터미널 상태판</text>
   <text x="648" y="122" font-family="Consolas, monospace" font-size="12" fill="#9fe39f">CPU  [###.......]  12%</text>
   <text x="648" y="142" font-family="Consolas, monospace" font-size="12" fill="#9fe39f">cpu3 [########] 100%</text>
@@ -46,14 +47,15 @@
   <text x="648" y="226" font-family="Consolas, monospace" font-size="12" fill="#ff7b7b">Z &lt;defunct&gt; ← 좀비</text>
 
   <!-- action -->
-  <rect x="630" y="280" width="240" height="84" rx="10" fill="#fff6ec" stroke="#d08a3a"/>
-  <text x="750" y="306" text-anchor="middle" font-weight="700" fill="#8a5212">키 입력 → kill(SIGTERM)</text>
-  <text x="648" y="330" font-size="12" fill="#555">z: 내 좀비의 부모 · x: 내 폭주</text>
-  <text x="648" y="348" font-size="12" fill="#555">smon과 그 셸은 대상에서 제외</text>
+  <rect x="630" y="266" width="240" height="98" rx="10" fill="#fff6ec" stroke="#d08a3a"/>
+  <text x="750" y="292" text-anchor="middle" font-weight="700" fill="#8a5212">키 입력 → 확인(y) → kill</text>
+  <text x="648" y="316" font-size="12" fill="#555">z: 내 좀비의 부모 · x: 내 폭주</text>
+  <text x="648" y="334" font-size="12" fill="#555">smon과 그 셸은 대상에서 제외</text>
+  <text x="648" y="352" font-size="12" fill="#555">SIGTERM 무시 → 다음엔 SIGKILL</text>
 
   <path d="M280 214H326" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
   <path d="M580 160H626" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
-  <path d="M750 254V276" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
+  <path d="M750 244V262" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
   <path d="M630 322H584" stroke="#555" stroke-width="2" marker-end="url(#a)"/>
 
   <text x="450" y="398" text-anchor="middle" font-size="12" fill="#777">C · gcc 4.8 · -lkstat · 외부 라이브러리 없음</text>

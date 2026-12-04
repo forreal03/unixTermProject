@@ -5,13 +5,15 @@
  *   ./load 4 15     15초 동안
  *
  * 자식은 alarm(SEC)를 걸고 무한 루프를 돈다. 시간이 되면 SIGALRM 기본 동작으로
- * 스스로 종료되므로, 시연이 꼬여도 부하가 남지 않는다. 부모는 모두 waitpid로 회수한다.
+ * 스스로 종료되므로, 시연이 꼬여도 부하가 남지 않는다. 부모는 모두 wait로 회수하고,
+ * getrusage로 자식들이 쓴 CPU 시간을 합쳐 보여 준다 (smon 화면과 비교용).
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 
 #define MAX_CHILD 4     /* 공용 서버: 8개 중 최대 4개만 */
@@ -54,5 +56,13 @@ int main(int argc, char **argv)
             printf("  pid %d 종료: exit %d\n", (int)pid, WEXITSTATUS(status));
     }
     printf("load: 모두 회수함 (좀비 없음)\n");
+
+    struct rusage ru;
+    if (getrusage(RUSAGE_CHILDREN, &ru) == 0) {
+        double user = ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6;
+        double sys = ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6;
+        printf("load: 자식들이 쓴 CPU 시간 %.1f초 (user %.1f + sys %.1f), 예상 %d초\n",
+               user + sys, user, sys, n * sec);
+    }
     return 0;
 }

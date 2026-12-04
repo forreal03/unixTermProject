@@ -7,6 +7,8 @@
  * 빌드: gcc -std=gnu99 -Wall -Wextra -o smon smon.c -lkstat
  *
  * 모든 사용자의 프로세스를 보여 주지만, 정리(z, x)는 내 프로세스에만 한다.
+ * 정리는 확인 문구에 보여 준 프로세스에만, y를 받은 뒤에 시그널을 보낸다.
+ * SIGTERM을 무시하고 살아남은 프로세스에는 다음 정리 때 SIGKILL을 보낸다.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,13 +31,16 @@
 #include <sys/time.h>
 #include <sys/utsname.h>
 
-#define INTERVAL    2       /* 갱신 간격(초) */
+#define INTERVAL_MS 2000    /* 갱신 간격 */
+#define RECHECK_MS  500     /* 시그널을 보낸 뒤 결과를 다시 재는 시점 */
 #define HOG_PCT     80.0    /* 이 이상 CPU를 쓰는 상태가 */
 #define HOG_SEC     10.0    /* 이 시간(초) 넘게 이어지면 폭주로 표시 */
-#define MIN_GAP_NS  500000000LL /* 측정 간격이 이보다 짧으면 CPU%를 새로 계산하지 않음 */
+#define MIN_GAP_NS  500000000LL  /* CPU%는 적어도 이만큼 떨어진 두 측정으로 계산 */
+#define WATCH_NS    1500000000LL /* SIGTERM 뒤 이만큼 지나도 살아 있으면 무시한 것으로 봄 */
 #define MAXP        4096    /* 프로세스 최대 개수 */
 #define MAXCPU      64
 #define MAXNET      8       /* 네트워크 인터페이스 최대 개수 */
+#define MAXT        64      /* 한 번에 정리하는 최대 개수 */
 
 struct proc {
     pid_t pid, ppid;
@@ -44,10 +49,19 @@ struct proc {
     int zombie;
     int mine;
     int protect;        /* smon 자신과 그 조상(셸, sshd): 정리 대상에서 제외 */
-    double cpu;         /* 지난 갱신 이후 CPU 사용률 (한 코어 = 100%) */
+    double cpu;         /* 비교 기준 측정 이후 CPU 사용률 (한 코어 = 100%) */
     double hog_sec;     /* HOG_PCT 이상이 이어진 시간(초) */
     long long cpu_ns;   /* 누적 CPU 시간 */
+    long long start_ns; /* 시작 시각: 재사용된 pid와 구분하는 데 쓴다 */
     size_t rss_kb;
+};
+
+/* 정리 대상. pid는 재사용되므로 시작 시각까지 같아야 같은 프로세스다 */
+struct target {
+    pid_t pid;
+    long long start_ns;
+    int sig;            /* SIGTERM, 또는 SIGTERM을 무시했던 프로세스면 SIGKILL */
+    char name[PRFNSZ];
 };
 
 struct cpu {
@@ -83,17 +97,63 @@ static const char *home = ".";
 static struct utsname un;
 static kstat_ctl_t *kc;
 
-static volatile sig_atomic_t g_tick, g_quit, g_winch;
+static volatile sig_atomic_t g_tick, g_quit, g_winch, g_tstp;
+static sigset_t sigs;   /* 평소에는 막아 두고, 키 입력을 기다리는 동안에만 받는 시그널 */
 static struct termios saved_tio;
 static int raw_on;
 static int rows = 24;
 
-static char msg[160];
-static char pending;    /* 확인을 기다리는 동작: 'z' 또는 'x' */
+static char msg[256];
+
+static char ask_what;               /* y를 기다리는 동작: 'z' 또는 'x' (없으면 0) */
+static struct target ask[MAXT];     /* 확인 문구에 보여 준 대상 */
+static int nask;
+
+static char sent_what;
+static struct target sent[MAXT];    /* 시그널을 보내고 끝나는지 지켜보는 대상 */
+static int nsent, nsent_total;
+static hrtime_t sent_hr;
+
+static struct target stubborn[MAXT]; /* SIGTERM을 받고도 살아남은 대상: 다음엔 SIGKILL */
+static int nstubborn;
 
 static void on_alarm(int s) { (void)s; g_tick = 1; }
 static void on_quit(int s)  { (void)s; g_quit = 1; }
 static void on_winch(int s) { (void)s; g_winch = 1; }
+static void on_tstp(int s)  { (void)s; g_tstp = 1; }
+
+static void set_handler(int sig, void (*fn)(int))
+{
+    struct sigaction sa;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = fn;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;    /* SA_RESTART 없음: 기다리던 read()가 EINTR로 깨어난다 */
+    sigaction(sig, &sa, NULL);
+}
+
+/* ---------- 타이머: ITIMER_REAL이 SIGALRM을 주기적으로 보낸다 ---------- */
+
+/* first_ms 뒤에 첫 SIGALRM, 그다음부터는 INTERVAL_MS마다 */
+static void timer_start(long first_ms)
+{
+    struct itimerval it;
+
+    it.it_value.tv_sec = first_ms / 1000;
+    it.it_value.tv_usec = first_ms % 1000 * 1000;
+    it.it_interval.tv_sec = INTERVAL_MS / 1000;
+    it.it_interval.tv_usec = INTERVAL_MS % 1000 * 1000;
+    setitimer(ITIMER_REAL, &it, NULL);
+}
+
+static void timer_stop(void)
+{
+    struct itimerval it;
+
+    memset(&it, 0, sizeof it);
+    setitimer(ITIMER_REAL, &it, NULL);
+}
 
 /* ---------- 터미널 ---------- */
 
@@ -101,7 +161,7 @@ static void term_restore(void)
 {
     if (raw_on) {
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved_tio);
-        fputs("\033[?25h\n", stdout); /* 커서 다시 보이기 */
+        fputs("\033[?7h\033[?25h\n", stdout); /* 자동 줄바꿈, 커서 되돌리기 */
         fflush(stdout);
         raw_on = 0;
     }
@@ -118,8 +178,8 @@ static void term_raw(void)
     t.c_cc[VTIME] = 0;
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &t);
     raw_on = 1;
-    atexit(term_restore);
-    fputs("\033[?25l", stdout);   /* 커서 숨기기 */
+    /* 커서 숨기기, 자동 줄바꿈 끄기: 창보다 긴 줄은 잘려서 화면이 밀리지 않는다 */
+    fputs("\033[?25l\033[?7l", stdout);
 }
 
 static void term_size(void)
@@ -127,6 +187,36 @@ static void term_size(void)
     struct winsize ws;
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0)
         rows = ws.ws_row;
+}
+
+/*
+ * Ctrl+Z: 터미널을 원래대로 돌려놓고 진짜로 멈춘다.
+ * SIGTSTP는 막혀 있으므로 raise로 보류해 두었다가 막음을 푸는 순간 멈추고,
+ * fg(SIGCONT)로 이어지면 그다음 줄부터 다시 설정한다.
+ */
+static void suspend(void)
+{
+    sigset_t tstp;
+
+    timer_stop();
+    term_restore();
+    set_handler(SIGTSTP, SIG_DFL);
+    sigemptyset(&tstp);
+    sigaddset(&tstp, SIGTSTP);
+    raise(SIGTSTP);
+    sigprocmask(SIG_UNBLOCK, &tstp, NULL);  /* 여기서 멈춘다 */
+    sigprocmask(SIG_BLOCK, &tstp, NULL);    /* fg 하면 여기부터 */
+    set_handler(SIGTSTP, on_tstp);
+    term_raw();
+    term_size();
+    g_tick = 1;                             /* 멈춘 동안 지난 상태를 바로 다시 잰다 */
+    timer_start(INTERVAL_MS);
+}
+
+static void stamp(char *buf, size_t len)
+{
+    time_t now = time(NULL);
+    strftime(buf, len, "%H:%M:%S", localtime(&now));
 }
 
 /* ---------- 사용자 이름 (getpwuid 결과를 캐시) ---------- */
@@ -242,12 +332,52 @@ static void sample_kstat(void)
 
 /* ---------- 프로세스 ---------- */
 
+static long long ns_of(timestruc_t t)
+{
+    return (long long)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+/* /proc/<pid>/psinfo 를 read 한 번으로 psinfo_t째 읽는다. 그사이 끝났으면 -1 */
+static int read_psinfo(pid_t pid, psinfo_t *ps)
+{
+    char path[64];
+    ssize_t n;
+    int fd;
+
+    snprintf(path, sizeof path, "/proc/%d/psinfo", (int)pid);
+    if ((fd = open(path, O_RDONLY)) < 0)
+        return -1;
+    n = read(fd, ps, sizeof *ps);
+    close(fd);
+    return n == (ssize_t)sizeof *ps ? 0 : -1;
+}
+
 static struct proc *find(struct proc *tab, int n, pid_t pid)
 {
     for (int i = 0; i < n; i++)
         if (tab[i].pid == pid)
             return &tab[i];
     return NULL;
+}
+
+/* pid와 시작 시각이 모두 같아야 같은 프로세스 */
+static struct proc *find_same(struct proc *tab, int n, pid_t pid, long long start_ns)
+{
+    struct proc *p = find(tab, n, pid);
+    return p && p->start_ns == start_ns ? p : NULL;
+}
+
+static int in_list(const struct target *tab, int n, pid_t pid, long long start_ns)
+{
+    for (int i = 0; i < n; i++)
+        if (tab[i].pid == pid && tab[i].start_ns == start_ns)
+            return 1;
+    return 0;
+}
+
+static int is_stubborn(const struct proc *p)
+{
+    return in_list(stubborn, nstubborn, p->pid, p->start_ns);
 }
 
 /* 위로 올릴 순서: 내 좀비·폭주 → 남의 좀비·폭주 → CPU → 메모리 */
@@ -274,27 +404,26 @@ static void sample_procs(void)
     struct dirent *e;
     uid_t seen[512];
     int nseen = 0;
+    hrtime_t now = gethrtime();
 
-    memcpy(prev, cur, sizeof(cur[0]) * ncur);
-    nprev = ncur;
-    prev_hr = cur_hr;
-    cur_hr = gethrtime();
+    /* 비교 기준은 MIN_GAP_NS 이상 지났을 때만 바꾼다. r을 연달아 눌러도
+       CPU%와 폭주 시간은 늘 0.5초 이상 떨어진 두 측정으로 계산된다 */
+    if (now - cur_hr >= MIN_GAP_NS) {
+        memcpy(prev, cur, sizeof(cur[0]) * ncur);
+        nprev = ncur;
+        prev_hr = cur_hr;
+    }
+    cur_hr = now;
+    hrtime_t gap = cur_hr - prev_hr;
     ncur = nmine = nzombie = nhog = 0;
 
     while (d && (e = readdir(d)) != NULL && ncur < MAXP) {
-        char path[64];
         psinfo_t ps;
-        int fd;
 
         if (e->d_name[0] < '0' || e->d_name[0] > '9')
             continue;
-        snprintf(path, sizeof path, "/proc/%s/psinfo", e->d_name);
-        if ((fd = open(path, O_RDONLY)) < 0)
+        if (read_psinfo((pid_t)atoi(e->d_name), &ps) < 0)
             continue;                       /* 그사이 끝난 프로세스 */
-        ssize_t n = read(fd, &ps, sizeof ps);
-        close(fd);
-        if (n != (ssize_t)sizeof ps)
-            continue;
 
         struct proc *p = &cur[ncur++];
         p->pid = ps.pr_pid;
@@ -305,18 +434,14 @@ static void sample_procs(void)
         snprintf(p->name, sizeof p->name, "%s",
                  p->zombie ? "<defunct>" : ps.pr_fname);
         p->rss_kb = ps.pr_rssize;
-        p->cpu_ns = (long long)ps.pr_time.tv_sec * 1000000000LL + ps.pr_time.tv_nsec;
+        p->cpu_ns = ns_of(ps.pr_time);
+        p->start_ns = ns_of(ps.pr_start);
         p->protect = 0;
 
-        struct proc *o = find(prev, nprev, p->pid);
-        hrtime_t gap = cur_hr - prev_hr;
+        struct proc *o = find_same(prev, nprev, p->pid, p->start_ns);
         if (!o) {
             p->cpu = 0;
             p->hog_sec = 0;
-        } else if (gap < MIN_GAP_NS) {
-            /* 키 입력 직후처럼 바로 다시 잰 경우: 값이 튀니 이전 값을 유지 */
-            p->cpu = o->cpu;
-            p->hog_sec = o->hog_sec;
         } else {
             p->cpu = 100.0 * (p->cpu_ns - o->cpu_ns) / (double)gap;
             p->hog_sec = p->cpu >= HOG_PCT ? o->hog_sec + gap / 1e9 : 0;
@@ -351,6 +476,84 @@ static void sample_procs(void)
     qsort(order, ncur, sizeof order[0], by_rank);
 }
 
+/* ---------- 정리 대상 (내 프로세스에만) ---------- */
+
+/* 'z': 내 좀비의 부모(내 것이고 보호 대상이 아닌 것), 'x': 내 폭주 프로세스 */
+static int targets(char what, struct target *out, int max)
+{
+    int n = 0;
+    for (int i = 0; i < ncur && n < max; i++) {
+        struct proc *p = &cur[i], *t = NULL;
+
+        if (!p->mine)
+            continue;
+        if (what == 'z' && p->zombie) {
+            struct proc *parent = find(cur, ncur, p->ppid);
+            if (parent && parent->mine && !parent->protect)
+                t = parent;
+        } else if (what == 'x' && !p->zombie && !p->protect && p->hog_sec >= HOG_SEC) {
+            t = p;
+        }
+        if (!t || in_list(out, n, t->pid, t->start_ns))
+            continue;
+        out[n].pid = t->pid;
+        out[n].start_ns = t->start_ns;
+        out[n].sig = is_stubborn(t) ? SIGKILL : SIGTERM;
+        snprintf(out[n].name, sizeof out[n].name, "%s", t->name);
+        n++;
+    }
+    return n;
+}
+
+/* 끝난 프로세스는 "SIGTERM 무시" 목록에서 뺀다 */
+static void prune_stubborn(void)
+{
+    int n = 0;
+    for (int i = 0; i < nstubborn; i++)
+        if (find_same(cur, ncur, stubborn[i].pid, stubborn[i].start_ns))
+            stubborn[n++] = stubborn[i];
+    nstubborn = n;
+}
+
+/* 시그널을 보낸 대상이 끝났는지 측정할 때마다 확인한다 */
+static void check_sent(void)
+{
+    char ts[16];
+    int alive = 0, ignored = 0;
+
+    if (nsent == 0)
+        return;
+    for (int i = 0; i < nsent; i++) {
+        struct proc *p = find_same(cur, ncur, sent[i].pid, sent[i].start_ns);
+        if (p && !p->zombie)                /* 좀비가 됐으면 끝난 것 */
+            sent[alive++] = sent[i];
+    }
+    nsent = alive;
+    stamp(ts, sizeof ts);
+    if (alive == 0) {
+        if (sent_what == 'z')
+            snprintf(msg, sizeof msg, "[%s] 좀비의 부모 %d개 종료됨 -> 좀비는 init이 넘겨받아 회수",
+                     ts, nsent_total);
+        else
+            snprintf(msg, sizeof msg, "[%s] 폭주 프로세스 %d개 종료됨", ts, nsent_total);
+        return;
+    }
+    if (cur_hr - sent_hr < WATCH_NS)
+        return;                             /* 조금 더 지켜본다 */
+
+    for (int i = 0; i < alive; i++)
+        if (sent[i].sig == SIGTERM && nstubborn < MAXT) {
+            stubborn[nstubborn++] = sent[i];
+            ignored++;
+        }
+    if (ignored)
+        snprintf(msg, sizeof msg, "[%s] %d개가 SIGTERM을 무시하고 살아 있음 -> 다시 %c, y 하면 SIGKILL",
+                 ts, ignored, sent_what);
+    else
+        snprintf(msg, sizeof msg, "[%s] %d개가 아직 끝나지 않음", ts, alive);
+    nsent = 0;
+}
+
 static void sample(void)
 {
     struct utmpx *ut;
@@ -376,71 +579,106 @@ static void sample(void)
 
     sample_kstat();
     sample_procs();
+    prune_stubborn();
+    check_sent();
 }
 
-/* ---------- 정리 동작 (내 프로세스에만) ---------- */
+/* ---------- 키 입력: 표시 → 확인(y) → 시그널 ---------- */
 
-/* 'z': 내 좀비의 부모(내 것이고 보호 대상이 아닌 것), 'x': 내 폭주 프로세스 */
-static int targets(char what, pid_t *out, int max)
+/* "1234 hog, 1240 hog 외 2개" */
+static void list_targets(char *buf, size_t len, const struct target *t, int n)
 {
-    int n = 0;
-    for (int i = 0; i < ncur && n < max; i++) {
-        struct proc *p = &cur[i];
-        pid_t t = 0;
+    size_t used = 0;
 
-        if (!p->mine)
-            continue;
-        if (what == 'z' && p->zombie) {
-            struct proc *parent = find(cur, ncur, p->ppid);
-            if (parent && parent->mine && !parent->protect)
-                t = parent->pid;
-        } else if (what == 'x' && !p->zombie && !p->protect && p->hog_sec >= HOG_SEC) {
-            t = p->pid;
-        }
-        if (!t)
-            continue;
-        int dup = 0;
-        for (int j = 0; j < n; j++)
-            if (out[j] == t)
-                dup = 1;
-        if (!dup)
-            out[n++] = t;
+    buf[0] = '\0';
+    for (int i = 0; i < n && i < 3 && used < len; i++)
+        used += snprintf(buf + used, len - used, "%s%d %s", i ? ", " : "",
+                         (int)t[i].pid, t[i].name);
+    if (n > 3 && used < len)
+        snprintf(buf + used, len - used, " 외 %d개", n - 3);
+}
+
+static void ask_kill(char what)
+{
+    const char *label = what == 'z' ? "좀비의 부모" : "폭주 프로세스";
+    char ts[16], list[128];
+    int nkill = 0;
+
+    stamp(ts, sizeof ts);
+    nask = targets(what, ask, MAXT);
+    if (nask == 0) {
+        snprintf(msg, sizeof msg, "[%s] %s", ts,
+                 what == 'z' ? "정리할 수 있는 내 좀비 없음 (남의 것·셸이 부모인 것은 제외)"
+                             : "내 폭주 프로세스 없음");
+        return;
     }
-    return n;
+    for (int i = 0; i < nask; i++)
+        nkill += ask[i].sig == SIGKILL;
+    list_targets(list, sizeof list, ask, nask);
+    ask_what = what;
+    if (nkill == 0)
+        snprintf(msg, sizeof msg, "[%s] 내 %s %d개(%s)에 SIGTERM을 보낼까? (y/n)",
+                 ts, label, nask, list);
+    else if (nkill == nask)
+        snprintf(msg, sizeof msg, "[%s] SIGTERM을 무시한 내 %s %d개(%s)에 SIGKILL을 보낼까? (y/n)",
+                 ts, label, nask, list);
+    else
+        snprintf(msg, sizeof msg, "[%s] 내 %s %d개(%s)에 SIGTERM을 보낼까? 무시했던 %d개는 SIGKILL (y/n)",
+                 ts, label, nask, list, nkill);
 }
 
-static void stamp(char *buf, size_t len)
+static void confirm(char c)
 {
-    time_t now = time(NULL);
-    strftime(buf, len, "%H:%M:%S", localtime(&now));
+    char what = ask_what;
+    const char *label = what == 'z' ? "좀비의 부모" : "폭주 프로세스";
+    struct target now[MAXT];
+    char ts[16];
+    int nnow, nkill = 0, skipped = 0;
+
+    stamp(ts, sizeof ts);
+    ask_what = 0;
+    if (c != 'y') {
+        snprintf(msg, sizeof msg, "[%s] 취소", ts);
+        return;
+    }
+
+    /* 보여 준 대상 가운데 지금도 조건에 맞고, 같은 프로세스인 것에만 보낸다 */
+    nnow = targets(what, now, MAXT);
+    sent_what = what;
+    nsent = 0;
+    for (int i = 0; i < nask; i++) {
+        struct target *t = &ask[i];
+        psinfo_t ps;
+
+        if (!in_list(now, nnow, t->pid, t->start_ns)    /* 그사이 조건이 바뀜 */
+            || read_psinfo(t->pid, &ps) < 0              /* 그사이 끝남 */
+            || ps.pr_uid != me || ns_of(ps.pr_start) != t->start_ns
+            || kill(t->pid, t->sig) < 0) {
+            skipped++;
+            continue;
+        }
+        nkill += t->sig == SIGKILL;
+        sent[nsent++] = *t;
+    }
+    nsent_total = nsent;
+    sent_hr = gethrtime();
+
+    if (nsent == 0) {
+        snprintf(msg, sizeof msg, "[%s] 보낼 대상 없음 (그사이 끝났거나 조건이 바뀜)", ts);
+        return;
+    }
+    snprintf(msg, sizeof msg, "[%s] %s %d개에 %s 보냄, 끝나는지 확인 중%s", ts, label, nsent,
+             nkill == 0 ? "SIGTERM" : nkill == nsent ? "SIGKILL" : "SIGTERM/SIGKILL",
+             skipped ? " (바뀐 것은 건너뜀)" : "");
+    timer_start(RECHECK_MS);                /* 0.5초 뒤에 다시 재서 결과를 보여 준다 */
 }
 
 static void key(char c)
 {
-    pid_t t[64];
-    char ts[16];
-    int n;
-
-    stamp(ts, sizeof ts);
-    if (pending) {
-        char what = pending;
-        pending = 0;
-        if (c != 'y') {
-            snprintf(msg, sizeof msg, "[%s] 취소", ts);
-            return;
-        }
-        n = targets(what, t, 64);
-        int ok = 0;
-        for (int i = 0; i < n; i++)
-            if (kill(t[i], SIGTERM) == 0)
-                ok++;
-        snprintf(msg, sizeof msg, "[%s] %d개 프로세스에 SIGTERM 보냄 (%s)", ts, ok,
-                 what == 'z' ? "좀비의 부모" : "CPU 폭주");
-        sleep(1);           /* 종료가 반영된 뒤 다시 측정 */
-        sample();
+    if (ask_what) {
+        confirm(c);
         return;
     }
-
     switch (c) {
     case 'q':
         g_quit = 1;
@@ -450,16 +688,7 @@ static void key(char c)
         break;
     case 'z':
     case 'x':
-        n = targets(c, t, 64);
-        if (n == 0) {
-            snprintf(msg, sizeof msg, "[%s] %s", ts,
-                     c == 'z' ? "정리할 수 있는 내 좀비 없음 (남의 것·셸이 부모인 것은 제외)"
-                              : "내 폭주 프로세스 없음");
-        } else {
-            pending = c;
-            snprintf(msg, sizeof msg, "[%s] 내 %s %d개에 SIGTERM을 보낼까? (y/n)", ts,
-                     c == 'z' ? "좀비의 부모" : "폭주 프로세스", n);
-        }
+        ask_kill(c);
         break;
     }
 }
@@ -562,6 +791,8 @@ static void draw(int interactive)
         const char *note = "";
         if (p->zombie)
             note = "  <- 좀비 (부모가 회수 안 함)";
+        else if (is_stubborn(p))
+            note = "  <- SIGTERM 무시함 (다시 정리하면 SIGKILL)";
         else if (p->hog_sec >= HOG_SEC)
             note = "  <- CPU 폭주";
         printf("%6d %6d  %-9.9s%s  %s  %5.1f %6.1fM  %s%s\n",
@@ -585,9 +816,15 @@ static void draw(int interactive)
 
 int main(int argc, char **argv)
 {
-    int once = (argc > 1 && strcmp(argv[1], "-1") == 0);
+    static char outbuf[1 << 16];
+    int once = (argc == 2 && strcmp(argv[1], "-1") == 0);
     struct passwd *pw;
-    struct sigaction sa;
+    sigset_t waitmask;
+
+    if (argc > 1 && !once) {
+        fprintf(stderr, "사용법: %s [-1]\n", argv[0]);
+        return 2;
+    }
 
     me = getuid();
     if ((pw = getpwuid(me)) != NULL)
@@ -603,47 +840,73 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    memset(&sa, 0, sizeof sa);
-    sigemptyset(&sa.sa_mask);
-    sa.sa_handler = on_alarm;   /* SA_RESTART 없음: read()가 EINTR로 깨어난다 */
-    sigaction(SIGALRM, &sa, NULL);
-    sa.sa_handler = on_quit;
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGHUP, &sa, NULL);
-    sa.sa_handler = on_winch;
-    sigaction(SIGWINCH, &sa, NULL);
+    /* 화면 한 장을 버퍼에 모았다가 fflush 때 write 한 번으로 내보낸다 (깜빡임 방지) */
+    setvbuf(stdout, outbuf, _IOFBF, sizeof outbuf);
 
+    /*
+     * 이 시그널들은 평소에 막아 두고, 키 입력을 기다리는 read() 동안에만 받는다.
+     * 측정·그리기 도중에는 시그널이 끼어들지 않아 출력이 EINTR로 끊기지 않는다.
+     */
+    sigemptyset(&sigs);
+    sigaddset(&sigs, SIGALRM);
+    sigaddset(&sigs, SIGINT);
+    sigaddset(&sigs, SIGQUIT);
+    sigaddset(&sigs, SIGTERM);
+    sigaddset(&sigs, SIGHUP);
+    sigaddset(&sigs, SIGWINCH);
+    sigaddset(&sigs, SIGTSTP);
+    sigprocmask(SIG_BLOCK, &sigs, &waitmask);
+
+    set_handler(SIGALRM, on_alarm);
+    set_handler(SIGINT, on_quit);
+    set_handler(SIGQUIT, on_quit);
+    set_handler(SIGTERM, on_quit);
+    set_handler(SIGHUP, on_quit);
+    set_handler(SIGWINCH, on_winch);
+    set_handler(SIGTSTP, on_tstp);
+
+    atexit(term_restore);
     term_raw();
     term_size();
     draw(1);
-    alarm(INTERVAL);
+    timer_start(INTERVAL_MS);
 
     while (!g_quit) {
         char c;
-        ssize_t n = read(STDIN_FILENO, &c, 1);
+        ssize_t n = -1;
+        int err = EINTR;
 
+        /* 막음을 푸는 순간 보류된 시그널이 처리된다. 플래그가 섰으면 read를 건너뛴다.
+           타이머가 주기적이라, 확인과 read 사이에 온 SIGALRM도 다음 주기에 다시 깨운다 */
+        sigprocmask(SIG_SETMASK, &waitmask, NULL);
+        if (!g_tick && !g_quit && !g_winch && !g_tstp) {
+            n = read(STDIN_FILENO, &c, 1);
+            err = errno;
+        }
+        sigprocmask(SIG_BLOCK, &sigs, NULL);
+
+        if (n == 0 || (n < 0 && err != EINTR))
+            break;                  /* 입력이 닫힘 */
         if (n == 1)
             key(c);
-        else if (n == 0)
-            break;                  /* 입력이 닫힘 */
-        else if (errno != EINTR)
-            break;
 
-        if (g_tick) {
-            g_tick = 0;
-            sample();
-            alarm(INTERVAL);
+        if (g_tstp) {
+            g_tstp = 0;
+            suspend();
         }
         if (g_winch) {
             g_winch = 0;
             term_size();
         }
+        if (g_tick) {
+            g_tick = 0;
+            sample();
+        }
         if (!g_quit)
             draw(1);
     }
 
-    alarm(0);
+    timer_stop();
     term_restore();
     if (kc)
         kstat_close(kc);

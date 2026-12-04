@@ -1,6 +1,8 @@
 CC = gcc
 CFLAGS = -std=gnu99 -Wall -Wextra -O2
 
+.PHONY: all clean
+
 all: smon load memhog hog z
 
 smon: smon.c

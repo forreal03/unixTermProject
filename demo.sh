@@ -16,8 +16,8 @@ step() {
 }
 
 cleanup() {
-    # 중간에 Ctrl+C로 끝내도 시연 프로세스를 남기지 않는다
-    pkill -U "$(id -u)" -x hog 2>/dev/null
+    # 중간에 Ctrl+C로 끝내도 시연 프로세스를 남기지 않는다 (hog -i는 SIGTERM을 무시하므로 KILL)
+    pkill -KILL -U "$(id -u)" -x hog 2>/dev/null
     pkill -U "$(id -u)" -x memhog 2>/dev/null
     pkill -U "$(id -u)" -x load 2>/dev/null
     pkill -U "$(id -u)" -x z 2>/dev/null
@@ -49,10 +49,11 @@ echo " 좀비 생성됨. 왼쪽 창에서 z -> y 를 눌러 정리하세요."
 printf " 정리를 확인했으면 [엔터] "
 read -r _
 
-step "5. CPU 폭주: 무한 루프 실행" \
-     "hog 100% -> 10초 뒤 'CPU 폭주' 표시 -> 왼쪽에서 x, y 누르면 사라짐"
-./hog &
-echo " hog 실행됨. 10초 기다린 뒤 왼쪽 창에서 x -> y 를 눌러 정리하세요."
+step "5. CPU 폭주: SIGTERM을 무시하는 무한 루프 실행" \
+     "hog 100% -> 10초 뒤 'CPU 폭주' -> x, y: 'SIGTERM 무시' 표시 -> 다시 x, y: SIGKILL로 사라짐"
+./hog -i &
+echo " hog 실행됨. 10초 기다린 뒤 왼쪽 창에서 x -> y 를 누르세요."
+echo " 'SIGTERM 무시' 표시가 뜨면 다시 x -> y 를 눌러 SIGKILL로 정리하세요."
 printf " 정리를 확인했으면 [엔터] "
 read -r _
 
